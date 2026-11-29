@@ -1,0 +1,68 @@
+name: Build Robot APK
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Prepare Android project
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'ROBOT_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }
+          rootProject.name = 'Robot'
+          include ':app' 
+          ROBOT_EOF
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'ROBOT_EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android { namespace 'com.robot.desk'; compileSdk 35
+           defaultConfig { applicationId 'com.robot.desk'; minSdk 23; targetSdk 32; versionCode 9; versionName '0.9' }
+          }
+          ROBOT_EOF
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'ROBOT_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.RECORD_AUDIO"/>
+          <queries><intent><action android:name="android.speech.RecognitionService"/></intent><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+          <application android:label="AI Robot" android:usesCleartextTraffic="true" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar"><activity android:name=".MainActivity" android:screenOrientation="landscape" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>
+          ROBOT_EOF
+          mkdir -p "$(dirname app/src/main/java/com/robot/desk/MainActivity.java)"
+          cat > app/src/main/java/com/robot/desk/MainActivity.java <<'ROBOT_EOF'
+          package com.robot.desk;
+          import android.app.*;import android.os.*;import android.content.*;import android.content.pm.PackageManager;import android.graphics.*;import android.speech.*;import android.speech.tts.*;import android.view.*;import android.widget.*;import org.json.*;import java.net.*;import java.io.*;import java.util.*;
+          public class MainActivity extends Activity {
+           Handler h=new Handler(); Face face; TextView status; SpeechRecognizer sr; TextToSpeech tts; boolean active=false,busy=false,ready=false,foreground=false; int gen=0,miss=0; String state="idle"; JSONArray history=new JSONArray();
+           public void onCreate(Bundle b){super.onCreate(b);getWindow().addFlags(128); immersive(); LinearLayout root=new LinearLayout(this);root.setOrientation(1);root.setBackgroundColor(Color.BLACK);LinearLayout top=new LinearLayout(this);Button mic=new Button(this);mic.setText("🎙 Диалог");mic.setOnClickListener(v->{if(active){stop();}else{active=true;miss=0;listen();}});top.addView(mic);Button chat=new Button(this);chat.setText("Чат");chat.setOnClickListener(v->{stop();EditText e=new EditText(this);new AlertDialog.Builder(this).setTitle("Вопрос роботу").setView(e).setPositiveButton("Отправить",(d,w)->ask(e.getText().toString())).setNegativeButton("Отмена",null).show();});top.addView(chat);root.addView(top);face=new Face();root.addView(face,new LinearLayout.LayoutParams(-1,0,1));status=new TextView(this);status.setTextColor(0xff75d9ee);status.setPadding(16,8,16,8);root.addView(status);setContentView(root);show("Готов • v0.9");tts=new TextToSpeech(this,s->{if(s==TextToSpeech.SUCCESS){tts.setLanguage(new Locale("ru","RU"));tts.setPitch(.85f);tts.setSpeechRate(1.05f);ready=tts.isLanguageAvailable(new Locale("ru","RU"))>=0;Set<Voice> vs=tts.getVoices();if(vs!=null)for(Voice voice:vs){if(voice.getLocale().getLanguage().equals("ru")&&voice.getName().toLowerCase(Locale.ROOT).matches(".*(male|yuri|pavel|dmitr).*" )&&!voice.isNetworkConnectionRequired()){tts.setVoice(voice);break;}}}});tts.setOnUtteranceProgressListener(new UtteranceProgressListener(){public void onStart(String id){h.post(()->{if(id.equals(""+gen)){state="talk";show("Говорю");}});}public void onDone(String id){h.post(()->done(id));}public void onError(String id){h.post(()->done(id));}}); }
+           void immersive(){getWindow().getDecorView().setSystemUiVisibility(5894);}
+           public void onWindowFocusChanged(boolean f){super.onWindowFocusChanged(f);if(f)immersive();}
+           protected void onResume(){super.onResume();foreground=true;}
+           protected void onPause(){foreground=false;stop();super.onPause();}
+           protected void onDestroy(){stop();if(tts!=null)tts.shutdown();super.onDestroy();}
+           void show(String s){status.setText(s);}
+           void clearRecognizer(){if(sr!=null){sr.destroy();sr=null;}}
+           void stop(){active=false;gen++;busy=false;clearRecognizer();if(tts!=null)tts.stop();state="idle";if(status!=null)show("Диалог остановлен • v0.9");}
+           void later(){if(active&&foreground){int g=gen;h.postDelayed(()->{if(g==gen&&active&&!busy)listen();},600);}}
+           void listen(){if(!active||busy||!foreground)return;if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},1);return;}if(!SpeechRecognizer.isRecognitionAvailable(this)){stop();show("Нет системного распознавания речи");return;}clearRecognizer();final int g=++gen;sr=SpeechRecognizer.createSpeechRecognizer(this);sr.setRecognitionListener(new RecognitionListener(){public void onReadyForSpeech(Bundle b){if(g==gen){state="listen";show("Слушаю");}}public void onBeginningOfSpeech(){}public void onRmsChanged(float f){}public void onBufferReceived(byte[] b){}public void onEndOfSpeech(){if(g==gen)show("Распознаю…");}public void onError(int e){if(g!=gen)return;clearRecognizer();if((e==6||e==7||e==8)&&++miss<3){later();}else{stop();show("Микрофон: ошибка "+e+". Нажми Диалог");}}public void onResults(Bundle b){if(g!=gen)return;ArrayList<String> a=b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);clearRecognizer();if(a==null||a.isEmpty()){later();return;}miss=0;ask(a.get(0));}public void onPartialResults(Bundle b){}public void onEvent(int t,Bundle b){}});Intent i=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);i.putExtra(RecognizerIntent.EXTRA_LANGUAGE,"ru-RU");i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS,false);try{sr.startListening(i);show("Включаю микрофон…");}catch(Exception e){stop();show("Не удалось включить микрофон");}}
+           public void onRequestPermissionsResult(int r,String[] p,int[] a){super.onRequestPermissionsResult(r,p,a);if(r==1&&a.length>0&&a[0]==0)listen();else stop();}
+           void ask(String q){if(q.trim().isEmpty()||busy)return;clearRecognizer();busy=true;state="think";show("Думаю: "+q);int g=++gen;final JSONArray m=new JSONArray();try{m.put(new JSONObject().put("role","system").put("content","Ты настольный робот. Отвечай коротко, естественно, по-русски."));for(int j=Math.max(0,history.length()-8);j<history.length();j++)m.put(history.get(j));m.put(new JSONObject().put("role","user").put("content",q));}catch(Exception e){}new Thread(()->{HttpURLConnection c=null;try{c=(HttpURLConnection)new URL("http://127.0.0.1:8765/api/chat").openConnection();c.setRequestMethod("POST");c.setConnectTimeout(10000);c.setReadTimeout(45000);c.setDoOutput(true);c.setRequestProperty("Origin","http://127.0.0.1:8765");c.setRequestProperty("Content-Type","application/json");try(OutputStream o=c.getOutputStream()){o.write(new JSONObject().put("messages",m).toString().getBytes("UTF-8"));}int code=c.getResponseCode();if(code!=200)throw new IOException("HTTP "+code);StringBuilder answer=new StringBuilder();try(BufferedReader rd=new BufferedReader(new InputStreamReader(c.getInputStream(),"UTF-8"))){String line;while((line=rd.readLine())!=null){if(!line.startsWith("data:"))continue;String data=line.substring(5).trim();if(data.equals("[DONE]"))break;JSONArray choices=new JSONObject(data).optJSONArray("choices");if(choices!=null&&choices.length()>0){JSONObject d=choices.getJSONObject(0).optJSONObject("delta");if(d!=null&&!d.isNull("content"))answer.append(d.optString("content",""));}}}String text=answer.toString().trim();if(text.isEmpty())throw new IOException("Пустой ответ");h.post(()->{if(g!=gen)return;try{history.put(new JSONObject().put("role","user").put("content",q));history.put(new JSONObject().put("role","assistant").put("content",text));while(history.length()>10)history.remove(0);}catch(Exception e){}show(text);if(!ready||tts.speak(text,TextToSpeech.QUEUE_FLUSH,null,""+g)==TextToSpeech.ERROR){busy=false;state="idle";show(text+" • Голос недоступен");later();}else h.postDelayed(()->{if(g==gen&&busy){tts.stop();done(""+g);}},60000);});}catch(Exception e){String err=e.getMessage();h.post(()->{if(g!=gen)return;stop();show("Сервер: "+err);});}finally{if(c!=null)c.disconnect();}}).start();}
+           void done(String id){if(!id.equals(""+gen)||!busy)return;busy=false;state="idle";show("Готов • v0.9");later();}
+           class Face extends View{Paint p=new Paint(3);long start=SystemClock.uptimeMillis();Face(){super(MainActivity.this);}protected void onDraw(Canvas c){super.onDraw(c);float w=getWidth(),ht=getHeight(),u=Math.min(w/400f,ht/200f);c.save();c.translate(w/2,ht/2);c.scale(u,u);double t=(SystemClock.uptimeMillis()-start)/1000.0;float x=(float)Math.sin(t*.55)*7;float blink=t%5.2>5.02?.10f:1;float eye=38*blink;p.setColor(0xff43dcff);for(int s:new int[]{-1,1}){float cx=s*70+x;c.drawRoundRect(cx-29,-20-eye,cx+29,-20+eye,16,16,p);}p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(5);p.setStrokeCap(Paint.Cap.ROUND);Path path=new Path();path.moveTo(-19,44);path.quadTo(0,state.equals("talk")?(float)(48+18*Math.abs(Math.sin(t*10))):60,19,44);c.drawPath(path,p);p.setStyle(Paint.Style.FILL);c.restore();postInvalidateDelayed(45);}}
+          }
+          ROBOT_EOF
+      - name: Build APK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Robot-v09
+          path: app/build/outputs/apk/debug/app-debug.apk
