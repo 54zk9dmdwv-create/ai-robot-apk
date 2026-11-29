@@ -58,6 +58,8 @@ jobs:
            class Face extends View{Paint p=new Paint(3);long start=SystemClock.uptimeMillis();Face(){super(MainActivity.this);}protected void onDraw(Canvas c){super.onDraw(c);float w=getWidth(),ht=getHeight(),u=Math.min(w/400f,ht/200f);c.save();c.translate(w/2,ht/2);c.scale(u,u);double t=(SystemClock.uptimeMillis()-start)/1000.0;float x=(float)Math.sin(t*.55)*7;float blink=t%5.2>5.02?.10f:1;float eye=38*blink;p.setColor(0xff43dcff);for(int s:new int[]{-1,1}){float cx=s*70+x;c.drawRoundRect(cx-29,-20-eye,cx+29,-20+eye,16,16,p);}p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(5);p.setStrokeCap(Paint.Cap.ROUND);Path path=new Path();path.moveTo(-19,44);path.quadTo(0,state.equals("talk")?(float)(48+18*Math.abs(Math.sin(t*10))):60,19,44);c.drawPath(path,p);p.setStyle(Paint.Style.FILL);c.restore();postInvalidateDelayed(45);}}
           }
           ROBOT_EOF
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
       - name: Build APK
         run: |
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
