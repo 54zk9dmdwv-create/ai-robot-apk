@@ -2,6 +2,17 @@ import os, json, time, uuid, threading, base64, hmac
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
+import asyncio
+import edge_tts
+
+async def synthesize(text, voice, rate, pitch):
+    chunks = []
+    async for part in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
+        if part["type"] == "audio": chunks.append(part["data"])
+    if not chunks: raise RuntimeError("Empty audio")
+    return b"".join(chunks)
+
+tts_slots = threading.BoundedSemaphore(2)
 
 key = os.environ.get('GIGA_KEY','').strip()
 password = os.environ.get('ROBOT_PASSWORD','')
@@ -48,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         body=json.dumps(data,ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
     def do_POST(self):
-        if self.path != '/api/chat': return self.reply(404,{'error':'Неверный адрес'})
+        if self.path not in ('/api/chat','/api/tts'): return self.reply(404,{'error':'Неверный адрес'})
         if not self.authorized(): return self.challenge()
         if self.headers.get('Origin') != ORIGIN: return self.reply(403,{'error':'Недопустимый источник запроса'})
         stage='Чтение запроса'
@@ -56,6 +67,18 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=65536: return self.reply(400,{'error':'Размер запроса недопустим'})
             data=json.loads(self.rfile.read(n))
+            if self.path == '/api/tts':
+                text = data.get('text', '')
+                if not isinstance(text, str) or not 0 < len(text.strip()) <= 2000: return self.reply(400, {'error':'Недопустимый текст озвучки'})
+                voice = data.get('voice')
+                if voice not in ('ru-RU-DmitryNeural','ru-RU-SvetlanaNeural'): voice = 'ru-RU-DmitryNeural'
+                rate = max(-30,min(40,int(data.get('rate',0))))
+                pitch = max(-30,min(30,int(data.get('pitch',0))))
+                if not tts_slots.acquire(blocking=False): return self.reply(429, {'error':'Озвучка занята'})
+                try:
+                    stage='Озвучка Microsoft'; audio = asyncio.run(asyncio.wait_for(synthesize(text,voice,f'{rate:+d}%',f'{pitch:+d}Hz'),25))
+                finally: tts_slots.release()
+                self.send_response(200); self.send_header('Content-Type','audio/mpeg'); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
             payload={'model':'GigaChat','messages':data['messages'],'max_tokens':180}
             url='https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
             stage='Авторизация'; t=get_token()
