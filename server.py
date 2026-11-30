@@ -6,6 +6,21 @@ import subprocess, shutil, tempfile
 
 
 def synthesize(text, voice, rate, pitch):
+    if voice == 'piper-denis':
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'speech.wav'
+                subprocess.run(['piper', '-m', '/voices/ru_RU-denis-medium.onnx', '--output-file', str(path), '--length-scale', str(1/(1+rate/100))], input=(text.replace('\n',' ')+'\n').encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5, check=True, env={**os.environ, 'OMP_NUM_THREADS':'1', 'OPENBLAS_NUM_THREADS':'1'})
+                audio = path.read_bytes()
+                if len(audio) > 44 and audio[:4] == b'RIFF':
+                    return audio
+                raise RuntimeError('Empty WAV')
+        except Exception as exc:
+            print('Piper fallback:', type(exc).__name__, flush=True)
+    return synthesize_espeak(text, voice, rate, pitch)
+
+
+def synthesize_espeak(text, voice, rate, pitch):
     engine = shutil.which('espeak-ng') or shutil.which('espeak')
     if not engine:
         raise RuntimeError('Движок не установлен: переключите Render на Docker')
@@ -18,7 +33,7 @@ def synthesize(text, voice, rate, pitch):
         raise RuntimeError('Пустой WAV')
     return audio
 
-tts_slots = threading.BoundedSemaphore(2)
+tts_slots = threading.BoundedSemaphore(1)
 
 key = os.environ.get('GIGA_KEY','').strip()
 password = os.environ.get('ROBOT_PASSWORD','')
@@ -77,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                 text = data.get('text', '')
                 if not isinstance(text, str) or not 0 < len(text.strip()) <= 2000: return self.reply(400, {'error':'Недопустимый текст озвучки'})
                 voice = data.get('voice')
-                if voice not in ('ru-RU-DmitryNeural','ru-RU-SvetlanaNeural'): voice = 'ru-RU-DmitryNeural'
+                if voice not in ('piper-denis','ru-RU-DmitryNeural','ru-RU-SvetlanaNeural'): voice = 'ru-RU-DmitryNeural'
                 rate = max(-30,min(40,int(data.get('rate',0))))
                 pitch = max(-30,min(30,int(data.get('pitch',0))))
                 if not tts_slots.acquire(blocking=False): return self.reply(429, {'error':'Озвучка занята'})

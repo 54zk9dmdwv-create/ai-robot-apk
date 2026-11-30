@@ -4,5 +4,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends espeak-ng && rm
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m piper.download_voices ru_RU-denis-medium --data-dir /voices
 COPY server.py index.html ./
 CMD ["python", "server.py"]
