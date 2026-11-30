@@ -6,6 +6,12 @@ import subprocess, shutil, tempfile
 
 
 import sys, select, wave
+from collections import OrderedDict
+
+# Bounded in-memory cache: accessed only under the TTS slot.
+audio_cache = OrderedDict()
+CACHE_LIMIT = 4 * 1024 * 1024
+cache_bytes = 0
 
 # Dedicated persistent worker. Only the TTS request slot may communicate with it.
 worker = None
@@ -51,7 +57,7 @@ def stop_worker():
         worker.stdout.close()
         worker = None
 
-def synthesize(text, voice, rate, pitch):
+def synthesize_uncached(text, voice, rate, pitch):
     if voice == 'piper-denis':
         started = time.monotonic()
         try:
@@ -73,6 +79,24 @@ def synthesize(text, voice, rate, pitch):
             print('Piper fallback:', type(exc).__name__, flush=True)
             stop_worker()
     return synthesize_espeak(text, voice, rate, pitch), 'eSpeak'
+
+
+def synthesize(text, voice, rate, pitch):
+    global cache_bytes
+    cache_key = (text.strip(), voice, rate, pitch)
+    if cache_key in audio_cache:
+        audio, engine = audio_cache[cache_key]
+        audio_cache.move_to_end(cache_key)
+        return audio, engine + ' (cache)'
+    audio, engine = synthesize_uncached(text, voice, rate, pitch)
+    # Never cache fallback audio for a Piper request.
+    if (voice != 'piper-denis' or engine == 'Piper') and len(audio) <= CACHE_LIMIT:
+        while audio_cache and cache_bytes + len(audio) > CACHE_LIMIT:
+            _, (old, _) = audio_cache.popitem(last=False)
+            cache_bytes -= len(old)
+        audio_cache[cache_key] = (audio, engine)
+        cache_bytes += len(audio)
+    return audio, engine
 
 
 def synthesize_espeak(text, voice, rate, pitch):
@@ -152,19 +176,20 @@ class Handler(BaseHTTPRequestHandler):
                 pitch = max(-30,min(30,int(data.get('pitch',0))))
                 if not tts_slots.acquire(blocking=False): return self.reply(429, {'error':'Озвучка занята'})
                 try:
-                    stage='Локальная озвучка'; audio, engine = synthesize(text,voice,rate,pitch)
+                    stage='Локальная озвучка'; tts_start = time.monotonic(); audio, engine = synthesize(text,voice,rate,pitch)
+                    print(f'TTS {engine}: {time.monotonic()-tts_start:.2f}s; chars={len(text)}', flush=True)
                 finally: tts_slots.release()
                 self.send_response(200); self.send_header('Content-Type','audio/wav'); self.send_header('X-TTS-Engine',engine); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
-            payload={'model':'GigaChat','messages':data['messages'],'max_tokens':180}
+            payload={'model':'GigaChat','messages':data['messages'],'max_tokens':120}
             url='https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
-            stage='Авторизация'; t=get_token()
+            chat_start = time.monotonic(); stage='Авторизация'; t=get_token()
             stage='Запрос GigaChat'
             def call(t): return requests.post(url,headers={'Authorization':'Bearer '+t,'Accept':'application/json'},json=payload,verify=CA,timeout=(15,45))
             r=call(t)
             if r.status_code==401:
                 stage='Повторная авторизация'; t=get_token(True); stage='Запрос GigaChat'; r=call(t)
             if not r.ok: return self.reply(502,{'error':'GigaChat: HTTP '+str(r.status_code)})
-            stage='Разбор ответа'; result=r.json()
+            stage='Разбор ответа'; result=r.json(); print(f'GigaChat: {time.monotonic()-chat_start:.2f}s', flush=True)
             return self.reply(200,result)
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception as e:
