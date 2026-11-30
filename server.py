@@ -5,19 +5,74 @@ import requests
 import subprocess, shutil, tempfile
 
 
+import sys, select, wave
+
+# Dedicated persistent worker. Only the TTS request slot may communicate with it.
+worker = None
+
+def piper_worker():
+    import onnxruntime as ort
+    from piper import PiperVoice, SynthesisConfig
+    from piper.config import PiperConfig
+    model = '/voices/ru_RU-denis-medium.onnx'
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    options.add_session_config_entry('session.inter_op.allow_spinning', '0')
+    voice = PiperVoice(session=ort.InferenceSession(model, sess_options=options, providers=['CPUExecutionProvider']), config=PiperConfig.from_dict(json.loads(Path(model+'.json').read_text())))
+    print('Piper model ready (one thread)', file=sys.stderr, flush=True)
+    for line in sys.stdin:
+        try:
+            job = json.loads(line)
+            with wave.open(job['path'], 'wb') as wav:
+                voice.synthesize_wav(job['text'], wav, syn_config=SynthesisConfig(length_scale=1/(1+job['rate']/100)))
+            print('OK', flush=True)
+        except Exception as exc:
+            print('Piper worker:', type(exc).__name__, file=sys.stderr, flush=True)
+            print('ERROR', flush=True)
+
+if '--piper-worker' in sys.argv:
+    piper_worker()
+    raise SystemExit(0)
+
+def start_worker():
+    global worker
+    if worker is None or worker.poll() is not None:
+        worker = subprocess.Popen([sys.executable, __file__, '--piper-worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env={**os.environ,'OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1'})
+    return worker
+
+def stop_worker():
+    global worker
+    if worker is not None:
+        worker.kill()
+        worker.wait()
+        worker.stdin.close()
+        worker.stdout.close()
+        worker = None
+
 def synthesize(text, voice, rate, pitch):
     if voice == 'piper-denis':
+        started = time.monotonic()
         try:
+            proc = start_worker()
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / 'speech.wav'
-                subprocess.run(['piper', '-m', '/voices/ru_RU-denis-medium.onnx', '--output-file', str(path), '--length-scale', str(1/(1+rate/100))], input=(text.replace('\n',' ')+'\n').encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5, check=True, env={**os.environ, 'OMP_NUM_THREADS':'1', 'OPENBLAS_NUM_THREADS':'1'})
+                proc.stdin.write(json.dumps({'text':text,'rate':rate,'path':str(path)})+'\n')
+                proc.stdin.flush()
+                if not select.select([proc.stdout], [], [], 18)[0]:
+                    raise TimeoutError('Piper synthesis deadline')
+                if proc.stdout.readline().strip() != 'OK':
+                    raise RuntimeError('Piper worker failed')
                 audio = path.read_bytes()
-                if len(audio) > 44 and audio[:4] == b'RIFF':
-                    return audio
-                raise RuntimeError('Empty WAV')
+                if len(audio) <= 44 or audio[:4] != b'RIFF':
+                    raise RuntimeError('Empty WAV')
+                print(f'Piper OK: {time.monotonic()-started:.2f}s', flush=True)
+                return audio, 'Piper'
         except Exception as exc:
             print('Piper fallback:', type(exc).__name__, flush=True)
-    return synthesize_espeak(text, voice, rate, pitch)
+            stop_worker()
+    return synthesize_espeak(text, voice, rate, pitch), 'eSpeak'
 
 
 def synthesize_espeak(text, voice, rate, pitch):
@@ -97,9 +152,9 @@ class Handler(BaseHTTPRequestHandler):
                 pitch = max(-30,min(30,int(data.get('pitch',0))))
                 if not tts_slots.acquire(blocking=False): return self.reply(429, {'error':'Озвучка занята'})
                 try:
-                    stage='Локальная озвучка'; audio = synthesize(text,voice,rate,pitch)
+                    stage='Локальная озвучка'; audio, engine = synthesize(text,voice,rate,pitch)
                 finally: tts_slots.release()
-                self.send_response(200); self.send_header('Content-Type','audio/wav'); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
+                self.send_response(200); self.send_header('Content-Type','audio/wav'); self.send_header('X-TTS-Engine',engine); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
             payload={'model':'GigaChat','messages':data['messages'],'max_tokens':180}
             url='https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
             stage='Авторизация'; t=get_token()
@@ -119,5 +174,11 @@ class Handler(BaseHTTPRequestHandler):
             try: self.reply(502,{'error':msg})
             except OSError: pass
 
+
+# Load the model concurrently with HTTP startup.
+try:
+    start_worker()
+except OSError as exc:
+    print('Piper startup:', type(exc).__name__, flush=True)
 
 ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT','10000'))), Handler).serve_forever()
