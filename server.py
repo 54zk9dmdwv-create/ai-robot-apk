@@ -19,8 +19,15 @@ def get_token(force=False):
     global token, expires
     with lock:
         if force or not token or time.time() >= expires:
-            r = requests.post('https://ngw.devices.sberbank.ru:9443/api/v2/oauth', headers={'Authorization':'Basic '+key,'RqUID':str(uuid.uuid4())}, data={'scope':'GIGACHAT_API_PERS'}, verify=CA, timeout=20)
-            if not r.ok: raise RuntimeError('Авторизация GigaChat: HTTP '+str(r.status_code))
+            r = requests.post('https://ngw.devices.sberbank.ru:9443/api/v2/oauth', headers={'Authorization':'Basic '+key,'RqUID':str(uuid.uuid4()),'Accept':'application/json','Content-Type':'application/x-www-form-urlencoded'}, data={'scope':os.environ.get('GIGA_SCOPE','GIGACHAT_API_PERS').strip()}, verify=CA, timeout=20)
+            if not r.ok:
+                try:
+                    code = r.json().get('code')
+                except (ValueError, AttributeError):
+                    code = None
+                descriptions = {1: 'Некорректный формат scope', 4: 'Не удалось декодировать ключ', 5: 'Не указан scope', 6: 'Ключ не соответствует данным API', 7: 'Ключ не соответствует версии API (scope)'}
+                detail = descriptions.get(code, 'Причина не определена') if isinstance(code, int) else 'Причина не определена'
+                raise RuntimeError('GigaChat HTTP '+str(r.status_code)+'; код '+(str(code) if isinstance(code, int) else 'не указан')+'; '+detail)
             token = r.json()['access_token']
             expires = time.time()+25*60
         return token
