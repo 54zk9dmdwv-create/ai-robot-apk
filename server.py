@@ -2,15 +2,21 @@ import os, json, time, uuid, threading, base64, hmac
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import requests
-import asyncio
-import edge_tts
+import subprocess, shutil, tempfile
 
-async def synthesize(text, voice, rate, pitch):
-    chunks = []
-    async for part in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
-        if part["type"] == "audio": chunks.append(part["data"])
-    if not chunks: raise RuntimeError("Empty audio")
-    return b"".join(chunks)
+
+def synthesize(text, voice, rate, pitch):
+    engine = shutil.which('espeak-ng') or shutil.which('espeak')
+    if not engine:
+        raise RuntimeError('Движок не установлен: переключите Render на Docker')
+    variant = 'ru+f3' if voice == 'ru-RU-SvetlanaNeural' else 'ru+m3'
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'speech.wav'
+        subprocess.run([engine, '-v', variant, '-s', str(round(155*(1+rate/100))), '-p', str(max(0,min(99,50+pitch))), '-w', str(path), '--stdin'], input=text.encode('utf-8'), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5, check=True)
+        audio = path.read_bytes()
+    if len(audio) < 44 or audio[:4] != b'RIFF':
+        raise RuntimeError('Пустой WAV')
+    return audio
 
 tts_slots = threading.BoundedSemaphore(2)
 
@@ -76,9 +82,9 @@ class Handler(BaseHTTPRequestHandler):
                 pitch = max(-30,min(30,int(data.get('pitch',0))))
                 if not tts_slots.acquire(blocking=False): return self.reply(429, {'error':'Озвучка занята'})
                 try:
-                    stage='Озвучка Microsoft'; audio = asyncio.run(asyncio.wait_for(synthesize(text,voice,f'{rate:+d}%',f'{pitch:+d}Hz'),25))
+                    stage='Локальная озвучка'; audio = synthesize(text,voice,rate,pitch)
                 finally: tts_slots.release()
-                self.send_response(200); self.send_header('Content-Type','audio/mpeg'); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
+                self.send_response(200); self.send_header('Content-Type','audio/wav'); self.send_header('Content-Length',str(len(audio))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(audio); return
             payload={'model':'GigaChat','messages':data['messages'],'max_tokens':180}
             url='https://gigachat.devices.sberbank.ru/api/v1/chat/completions'
             stage='Авторизация'; t=get_token()
